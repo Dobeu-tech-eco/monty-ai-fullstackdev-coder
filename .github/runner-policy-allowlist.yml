@@ -1,0 +1,14 @@
+# Runner-policy allowlist — the ONLY way a job in this repo may use a
+# GitHub-hosted runner (ubuntu-*, windows-*, macos-*).
+#
+# Org law (Jeremy, 2026-12-18): all CI runs on self-hosted runners. Hosted
+# is allowed only where technically impossible, with Jeremy's per-case
+# approval recorded here. Each entry needs:
+#   workflow: the workflow file name, e.g. ci.yml
+#   job:      the job id (or its display name) in that workflow
+#   reason:   why the self-hosted fleet cannot run this job today (evidence)
+#   approved: who approved it and when, e.g. "Jeremy — 2026-12-22"
+#
+# Keep this list empty or shrinking. An entry without a reason and an
+# approval reference is not a real exception.
+allowlist: []
