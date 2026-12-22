@@ -1,0 +1,477 @@
+name: Runner policy guard
+
+# Org law (Jeremy, 2026-12-18; ephemeral self-hosted standard picked
+# 2026-12-21): every CI job in Dobeu-tech-eco runs on a self-hosted runner.
+# GitHub-hosted labels (ubuntu-*, windows-*, macos-*) fail this check unless
+# the job has an entry in .github/runner-policy-allowlist.yml carrying a
+# reason and an approval reference. This guard itself runs on a self-hosted
+# runner and uses no actions beyond actions/checkout.
+#
+# This check is NOT a required status check yet. It becomes required once
+# this repo's workflows are fully migrated to self-hosted runners.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - '.github/runner-policy-allowlist.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - '.github/runner-policy-allowlist.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-policy-guard-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runner-policy:
+    name: Runner policy (self-hosted only)
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scan workflows for GitHub-hosted runner labels
+        run: |
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """Runner-policy guard: fail if any job in .github/workflows requests a
+          GitHub-hosted runner without an allowlist entry.
+
+          Org law (Jeremy, 2026-12-18; ephemeral standard picked 2026-12-21):
+          all Dobeu-tech-eco CI runs on self-hosted runners. GitHub-hosted labels
+          (ubuntu-*, windows-*, macos-*) are banned unless the job is listed in
+          .github/runner-policy-allowlist.yml with a reason and an approval
+          reference. Pure standard library; no PyYAML needed on the runner.
+          """
+          import re
+          import sys
+          from pathlib import Path
+
+          # GitHub-hosted labels always carry a version/variant suffix after a dash
+          # (ubuntu-latest, ubuntu-24.04, windows-2022, macos-14, macos-26). The bare
+          # OS words (Linux, macOS, Windows) are standard labels on self-hosted
+          # runners and must never match.
+          HOSTED_RE = re.compile(r"^(ubuntu|windows|macos)-", re.IGNORECASE)
+          ALLOWLIST_PATH = Path(".github/runner-policy-allowlist.yml")
+
+
+          def strip_comment(line):
+              in_s = in_d = False
+              for i, ch in enumerate(line):
+                  if ch == "'" and not in_d:
+                      in_s = not in_s
+                  elif ch == '"' and not in_s:
+                      in_d = not in_d
+                  elif ch == "#" and not in_s and not in_d and (i == 0 or line[i - 1] in " \t"):
+                      return line[:i]
+              return line
+
+
+          def unquote(s):
+              s = s.strip()
+              if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+                  return s[1:-1]
+              return s
+
+
+          def split_flow(s):
+              parts, depth, in_s, in_d, cur = [], 0, False, False, ""
+              for ch in s:
+                  if ch == "'" and not in_d:
+                      in_s = not in_s
+                  elif ch == '"' and not in_s:
+                      in_d = not in_d
+                  elif not in_s and not in_d:
+                      if ch in "[{":
+                          depth += 1
+                      elif ch in "]}":
+                          depth -= 1
+                      elif ch == "," and depth == 0:
+                          parts.append(cur)
+                          cur = ""
+                          continue
+                  cur += ch
+              if cur.strip():
+                  parts.append(cur)
+              return [unquote(p) for p in parts if p.strip()]
+
+
+          def prepare(text):
+              """Return [(indent, content)] with comments and blank lines removed."""
+              out = []
+              for raw in text.split("\n"):
+                  content = strip_comment(raw.rstrip("\r")).rstrip()
+                  if content.strip() in ("", "---", "..."):
+                      continue
+                  indent = len(content) - len(content.lstrip(" "))
+                  out.append((indent, content.strip()))
+              return out
+
+
+          KEY_RE = re.compile(r"^([^:\s][^:]*?):(\s+(.*))?$")
+
+
+          def key_of(content):
+              m = KEY_RE.match(content)
+              if not m:
+                  return None, None
+              return unquote(m.group(1)), (m.group(3) if m.group(3) is not None else "")
+
+
+          def collect_block(lines, start, parent_indent):
+              """Lines belonging to a block under a key at parent_indent."""
+              block = []
+              i = start
+              while i < len(lines) and lines[i][0] > parent_indent:
+                  block.append(lines[i])
+                  i += 1
+              return block, i
+
+
+          def parse_scalar_or_list(lines, i, key_indent, inline):
+              """Parse the value of a key: inline scalar/flow, block list, or block map.
+              Returns (kind, value, next_i) where kind in scalar|list|map|empty."""
+              inline = inline.strip()
+              if inline.startswith("|") or inline.startswith(">"):
+                  # Block scalar: consume deeper lines, content irrelevant here.
+                  _, nxt = collect_block(lines, i + 1, key_indent)
+                  return "scalar", "", nxt
+              if inline:
+                  # Possibly a multi-line flow collection.
+                  while inline.startswith("[") and inline.count("[") > inline.count("]") and i + 1 < len(lines):
+                      i += 1
+                      inline += " " + lines[i][1]
+                  if inline.startswith("[") and inline.endswith("]"):
+                      return "list", split_flow(inline[1:-1]), i + 1
+                  if inline.startswith("{") and inline.endswith("}"):
+                      result = {}
+                      for part in split_flow(inline[1:-1]):
+                          k, v = key_of(part)
+                          if k is not None:
+                              v = (v or "").strip()
+                              if v.startswith("[") and v.endswith("]"):
+                                  result[k] = split_flow(v[1:-1])
+                              else:
+                                  result[k] = unquote(v)
+                      return "map", result, i + 1
+                  return "scalar", unquote(inline), i + 1
+              # Value is a nested block.
+              block, nxt = collect_block(lines, i + 1, key_indent)
+              if not block:
+                  return "empty", None, nxt
+              bind = block[0][0]
+              if block[0][1].startswith("- ") or block[0][1] == "-":
+                  vals = []
+                  for ind, content in block:
+                      if ind == bind and (content.startswith("- ") or content == "-"):
+                          item = content[1:].strip()
+                          if item:
+                              vals.append(unquote(item))
+                  return "list", vals, nxt
+              result = {}
+              j = 0
+              while j < len(block):
+                  ind, content = block[j]
+                  if ind == bind:
+                      k, v = key_of(content)
+                      if k is not None:
+                          if v.strip():
+                              vv = v.strip()
+                              if vv.startswith("[") and vv.endswith("]"):
+                                  result[k] = split_flow(vv[1:-1])
+                              else:
+                                  result[k] = unquote(vv)
+                          else:
+                              sub = [b for b in block[j + 1:] if b[0] > bind]
+                              vals = [unquote(c[1:].strip()) for c in sub
+                                      if c[1].startswith("- ") or c[1] == "-"]
+                              if vals:
+                                  result[k] = vals
+                              elif sub:
+                                  result[k] = sub[0][1]
+                              else:
+                                  result[k] = ""
+                  j += 1
+              return "map", result, nxt
+
+
+          def parse_matrix(block):
+              """block = lines of a strategy block. Return (axes, includes, is_expr)."""
+              axes, includes = {}, []
+              i = 0
+              while i < len(block):
+                  ind, content = block[i]
+                  k, v = key_of(content)
+                  if k == "matrix":
+                      if v.strip():
+                          return axes, includes, True  # expression matrix
+                      sub, _ = collect_block(block, i + 1, ind)
+                      j = 0
+                      while j < len(sub):
+                          sind, scontent = sub[j]
+                          sk, sv = key_of(scontent)
+                          if sk == "include":
+                              # List of mappings; gather per-entry key: value pairs.
+                              entry = None
+                              for eind, econtent in sub[j + 1:]:
+                                  if econtent.startswith("- ") or econtent == "-":
+                                      if entry:
+                                          includes.append(entry)
+                                      entry = {}
+                                      rest = econtent[1:].strip()
+                                      if rest:
+                                          ek, ev = key_of(rest)
+                                          if ek is not None:
+                                              entry[ek] = unquote(ev)
+                                  elif entry is not None:
+                                      ek, ev = key_of(econtent)
+                                      if ek is not None:
+                                          entry[ek] = unquote(ev)
+                              if entry:
+                                  includes.append(entry)
+                              break
+                          if sk == "exclude":
+                              break
+                          if sk is not None:
+                              if sv.strip().startswith("["):
+                                  axes[sk] = split_flow(sv.strip()[1:sv.strip().rfind("]")])
+                              elif sv.strip():
+                                  axes[sk] = [unquote(sv)]
+                              else:
+                                  vals = []
+                                  for aind, acontent in sub[j + 1:]:
+                                      if aind <= sind:
+                                          break
+                                      if acontent.startswith("- "):
+                                          vals.append(unquote(acontent[1:].strip()))
+                                  axes[sk] = vals
+                          j += 1
+                      break
+                  i += 1
+              return axes, includes, False
+
+
+          def parse_jobs(text):
+              """Return [{key, name, uses, runs_on, matrix_axes, matrix_includes, matrix_expr}]."""
+              lines = prepare(text)
+              jobs = []
+              i = 0
+              while i < len(lines):
+                  ind, content = lines[i]
+                  k, _ = key_of(content)
+                  if ind == 0 and k == "jobs":
+                      block, nxt = collect_block(lines, i + 1, 0)
+                      if block:
+                          job_indent = block[0][0]
+                          j = 0
+                          while j < len(block):
+                              jind, jcontent = block[j]
+                              if jind == job_indent:
+                                  jk, _ = key_of(jcontent)
+                                  if jk is not None and not jcontent.startswith("- "):
+                                      job = {"key": jk, "name": None, "uses": False,
+                                             "runs_on": None, "matrix_axes": {},
+                                             "matrix_includes": [], "matrix_expr": False}
+                                      jblock, jnxt = collect_block(block, j + 1, job_indent)
+                                      if jblock:
+                                          content_indent = jblock[0][0]
+                                          m = 0
+                                          while m < len(jblock):
+                                              mind, mcontent = jblock[m]
+                                              if mind != content_indent:
+                                                  m += 1
+                                                  continue
+                                              mk, mv = key_of(mcontent)
+                                              if mk == "name" and mv.strip():
+                                                  job["name"] = unquote(mv)
+                                              elif mk == "uses":
+                                                  job["uses"] = True
+                                              elif mk == "runs-on":
+                                                  kind, val, _ = parse_scalar_or_list(
+                                                      jblock, m, mind, mv)
+                                                  job["runs_on"] = (kind, val)
+                                              elif mk == "strategy":
+                                                  sblock, _ = collect_block(jblock, m + 1, mind)
+                                                  axes, incs, is_expr = parse_matrix(
+                                                      [(mind, mcontent)] + sblock)
+                                                  job["matrix_axes"] = axes
+                                                  job["matrix_includes"] = incs
+                                                  job["matrix_expr"] = is_expr
+                                              m += 1
+                                      jobs.append(job)
+                                      j = jnxt
+                                      continue
+                              j += 1
+                      i = nxt
+                      continue
+                  i += 1
+              return jobs
+
+
+          def classify_labels(labels):
+              # A set carrying the 'self-hosted' label can only match a self-hosted
+              # runner (GitHub-hosted runners never carry it), so it passes outright.
+              if any(l.lower() == "self-hosted" for l in labels):
+                  return "self", []
+              hosted = [l for l in labels if HOSTED_RE.match(l)]
+              if hosted:
+                  return "hosted", hosted
+              if not labels:
+                  return "unknown", []
+              return "custom", []
+
+
+          def resolve_job(job):
+              """Return (status, labels, detail). status: ok|hosted|unresolved|skip."""
+              if job["uses"] and job["runs_on"] is None:
+                  return "skip", [], "reusable-workflow caller job"
+              if job["runs_on"] is None:
+                  return "skip", [], "no runs-on"
+              kind, val = job["runs_on"]
+              if kind == "scalar":
+                  v = val.strip()
+                  if not v:
+                      return "skip", [], "empty runs-on"
+                  if "${{" in v:
+                      m = re.search(r"matrix\.([A-Za-z0-9_-]+)", v)
+                      if m:
+                          axis = m.group(1)
+                          vals = list(job["matrix_axes"].get(axis, []))
+                          for entry in job["matrix_includes"]:
+                              if axis in entry:
+                                  vals.append(entry[axis])
+                          if job["matrix_expr"] or not vals:
+                              return "unresolved", [], f"runs-on {v!r}: matrix axis {axis!r} not resolvable from the workflow"
+                          # Each matrix value is a separate job instance with that
+                          # single label, so classify values one by one (the label-set
+                          # shortcut for 'self-hosted' must not whitewash a hosted
+                          # sibling value).
+                          hosted = [x for x in vals if classify_labels([x])[0] == "hosted"]
+                          if hosted:
+                              return "hosted", hosted, f"via matrix axis {axis!r}"
+                          return "ok", vals, f"via matrix axis {axis!r}"
+                      return "unresolved", [], f"runs-on is an expression: {v!r}"
+                  cls, hosted = classify_labels([v])
+                  if cls == "hosted":
+                      return "hosted", hosted, ""
+                  if cls == "unknown":
+                      return "unresolved", [], "empty runs-on"
+                  return "ok", [v], ""
+              if kind == "list":
+                  cls, hosted = classify_labels(val)
+                  if cls == "hosted":
+                      return "hosted", hosted, ""
+                  return "ok", val, ""
+              if kind == "map":
+                  labels = val.get("labels")
+                  if labels is None:
+                      if val.get("group"):
+                          return "ok", [], f"runner group {val['group']!r}"
+                      return "unresolved", [], "runs-on mapping with neither labels nor group"
+                  if isinstance(labels, str):
+                      labels = [labels]
+                  cls, hosted = classify_labels(labels)
+                  if cls == "hosted":
+                      return "hosted", hosted, ""
+                  return "ok", labels, ""
+              return "unresolved", [], f"unparsed runs-on ({kind})"
+
+
+          def load_allowlist():
+              entries = []
+              if not ALLOWLIST_PATH.exists():
+                  return entries
+              current = None
+              for raw in ALLOWLIST_PATH.read_text().split("\n"):
+                  line = strip_comment(raw).rstrip()
+                  if not line.strip():
+                      continue
+                  stripped = line.strip()
+                  if stripped.startswith("- "):
+                      if current:
+                          entries.append(current)
+                      current = {}
+                      stripped = stripped[1:].strip()
+                      if not stripped:
+                          continue
+                  if current is not None and ":" in stripped:
+                      k, v = key_of(stripped)
+                      if k in ("workflow", "job", "reason", "approved"):
+                          current[k] = unquote(v or "")
+              if current:
+                  entries.append(current)
+              return entries
+
+
+          def main():
+              root = Path(".github/workflows")
+              files = sorted(root.glob("*.yml")) + sorted(root.glob("*.yaml"))
+              allow = load_allowlist()
+
+              def allowlisted(fname, job):
+                  for e in allow:
+                      if e.get("workflow") == fname and (e.get("job") == job["key"] or
+                                                         (job["name"] and e.get("job") == job["name"])):
+                          return e
+                  return None
+
+              violations, notes = [], []
+              for path in files:
+                  for job in parse_jobs(path.read_text()):
+                      status, labels, detail = resolve_job(job)
+                      label = job["name"] or job["key"]
+                      if status == "hosted":
+                          entry = allowlisted(path.name, job)
+                          if entry:
+                              notes.append(
+                                  f"ALLOWLISTED {path.name}: job {job['key']!r} ({label}) uses "
+                                  f"{labels} — {entry.get('reason', '')} [{entry.get('approved', '')}]")
+                          else:
+                              violations.append(
+                                  f"{path.name}: job {job['key']!r} ({label}) requests GitHub-hosted "
+                                  f"runner label(s) {labels} {detail}".strip())
+                      elif status == "unresolved":
+                          entry = allowlisted(path.name, job)
+                          if entry:
+                              notes.append(
+                                  f"ALLOWLISTED {path.name}: job {job['key']!r} ({label}) — {detail}")
+                          else:
+                              violations.append(
+                                  f"{path.name}: job {job['key']!r} ({label}): {detail} — "
+                                  "runs-on must be a literal self-hosted label set, a resolvable "
+                                  "matrix, or an allowlist entry")
+                      elif status == "ok" and labels:
+                          cls, _ = classify_labels(labels)
+                          if cls == "custom":
+                              notes.append(
+                                  f"NOTE {path.name}: job {job['key']!r} ({label}) uses custom "
+                                  f"label(s) {labels} with no 'self-hosted' label — custom labels "
+                                  "only exist on self-hosted runners, so this passes; add the "
+                                  "'self-hosted' label for clarity")
+              for n in notes:
+                  print(n)
+              if violations:
+                  print("\nRunner policy FAILED — GitHub-hosted runners are banned in this org")
+                  print("(Jeremy's law, 2026-12-18: all CI on self-hosted runners; hosted only")
+                  print("where technically impossible, with an allowlist entry in")
+                  print(".github/runner-policy-allowlist.yml carrying a reason + approval):")
+                  for v in violations:
+                      print(f"  - {v}")
+                  return 1
+              print(f"\nRunner policy passed: {len(files)} workflow file(s), no unallowlisted hosted labels.")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+          PYEOF
