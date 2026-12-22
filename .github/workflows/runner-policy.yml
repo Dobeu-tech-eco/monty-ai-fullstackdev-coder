@@ -30,8 +30,11 @@ concurrency:
 
 jobs:
   runner-policy:
+    # Pinned to the rr-gha pool: the plain `geekom` runner cannot extract
+    # action archives (tar fails there with "Function not implemented"),
+    # which made "Set up job" fail whenever this job landed on it.
     name: Runner policy (self-hosted only)
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, rr-gha]
     timeout-minutes: 5
     steps:
       - name: Checkout
@@ -61,6 +64,10 @@ jobs:
           # OS words (Linux, macOS, Windows) are standard labels on self-hosted
           # runners and must never match.
           HOSTED_RE = re.compile(r"^(ubuntu|windows|macos)-", re.IGNORECASE)
+          # Built at runtime on purpose: the literal sequence must not appear
+          # in this file, because GitHub expression-lexes run: blocks and
+          # rejects the whole workflow when it finds it in a script.
+          EXPR_OPEN = "$" + "{{"
           ALLOWLIST_PATH = Path(".github/runner-policy-allowlist.yml")
 
 
@@ -341,7 +348,7 @@ jobs:
                   v = val.strip()
                   if not v:
                       return "skip", [], "empty runs-on"
-                  if "${{" in v:
+                  if EXPR_OPEN in v:
                       m = re.search(r"matrix\.([A-Za-z0-9_-]+)", v)
                       if m:
                           axis = m.group(1)
